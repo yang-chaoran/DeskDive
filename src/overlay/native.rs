@@ -1129,8 +1129,8 @@ impl<S: Surfaces> Hud<S> {
     }
 
     fn sync_reply(&mut self) -> bool {
-        let gen = self.shared.reply_gen.load(Ordering::Acquire);
-        if gen == self.seen_reply_gen {
+        let current_gen = self.shared.reply_gen.load(Ordering::Acquire);
+        if current_gen == self.seen_reply_gen {
             return false;
         }
         let next = self.shared.reply_text.lock().unwrap().clone();
