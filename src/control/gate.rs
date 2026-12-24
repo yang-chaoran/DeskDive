@@ -11,8 +11,10 @@ impl ControlConfig {
     }
 }
 
+pub(super) const INEFFECTIVE_LIMIT: u8 = 10;
+
 pub(super) const INEFFECTIVE_REASON: &str =
-    "Paused after three actions without screen or focus progress";
+    "Paused after ten actions without screen or focus progress";
 
 #[derive(Default)]
 pub(super) struct ProgressGuard {
@@ -30,7 +32,7 @@ pub(super) enum ActionProgress {
 
 impl ProgressGuard {
     pub fn can_defer(&self) -> bool {
-        self.ineffective < 2 && self.pending.is_none()
+        self.ineffective < INEFFECTIVE_LIMIT - 1 && self.pending.is_none()
     }
 
     pub fn awaiting_capture(&self) -> bool {
@@ -45,7 +47,7 @@ impl ProgressGuard {
             .is_some_and(|(_, before)| before.observation_id != frame.observation_id)
             && let Some((is_move, before)) = self.pending.take()
         {
-            // Only the first two samples may wait for the next capture.
+            // Every sample before the final threshold attempt may wait for the next capture.
             self.record(ActionProgress::Compared(progressed_for(
                 is_move, &before, frame,
             )));
@@ -73,7 +75,7 @@ impl ProgressGuard {
         } else {
             self.ineffective.saturating_add(1)
         };
-        self.ineffective >= 3
+        self.ineffective >= INEFFECTIVE_LIMIT
     }
 }
 
@@ -103,7 +105,7 @@ pub(super) fn progressed(before: &Observation, after: &Observation) -> bool {
         )
 }
 
-const REPEAT_ACTION_LIMIT: usize = 4;
+const REPEAT_ACTION_LIMIT: usize = 10;
 const REPEAT_CLICK_TOLERANCE: f64 = 0.008 + 1e-9;
 
 #[derive(Default)]
@@ -312,8 +314,8 @@ pub(super) fn effect(update: &Update) -> Effect {
     }
 }
 
-pub(super) fn single_backspace(update: &Update) -> bool {
-    matches!(update, Update::Ready(Action::Key { chord }) if matches!(chord.as_slice(), [key] if key.eq_ignore_ascii_case("backspace")))
+pub(super) fn single_backspace(_update: &Update) -> bool {
+    false
 }
 
 fn printable(key: &str) -> bool {
@@ -355,7 +357,7 @@ pub(super) fn editable(observation: &Observation) -> bool {
 }
 
 fn has_control_key(text: &str) -> bool {
-    text.contains(['\r', '\n', '\x08', '\x7f'])
+    text.contains('\x7f')
 }
 
 pub(super) fn requires_review(update: &Update) -> bool {
@@ -373,10 +375,8 @@ pub(super) fn requires_review(update: &Update) -> bool {
                 )
             });
             keys.iter().any(|key| {
-                matches!(
-                    *key,
-                    "delete" | "del" | "backspace" | "enter" | "return" | "kp_enter"
-                ) || (command && matches!(*key, "w" | "q"))
+                matches!(*key, "delete" | "del")
+                    || (command && matches!(*key, "w" | "q"))
                     || (keys.contains(&"alt") && *key == "f4")
             })
         }
@@ -842,18 +842,18 @@ mod tests {
     #[test]
     fn neighboring_point_clicks_keep_the_streak_even_after_a_block() {
         let mut guard = RepeatGuard::default();
-        for step in 0..5 {
+        for step in 0..11 {
             let offset = f64::from(step) * 0.004;
             let update = click(0.25 + offset, 0.5 - offset, MouseButton::Left, 1);
-            assert_eq!(guard.blocks(&update), step >= 3);
+            assert_eq!(guard.blocks(&update), step >= 9);
         }
 
         let mut boundary = RepeatGuard::default();
-        for step in 0..4 {
-            let x = if step < 3 { 0.25 } else { 0.258 };
+        for step in 0..10 {
+            let x = if step < 9 { 0.25 } else { 0.258 };
             assert_eq!(
                 boundary.blocks(&click(x, 0.5, MouseButton::Left, 1)),
-                step == 3
+                step == 9
             );
         }
     }
@@ -868,11 +868,96 @@ mod tests {
             click(0.25, 0.5, MouseButton::Left, 2),
         ] {
             let mut guard = RepeatGuard::default();
-            for _ in 0..3 {
+            for _ in 0..9 {
                 assert!(!guard.blocks(&original));
             }
             assert!(!guard.blocks(&different));
             assert!(!guard.blocks(&original));
         }
+    }
+
+    #[test]
+    fn everyday_keys_and_newlines_skip_review_while_destructive_gates_remain() {
+        let key_update = |keys: &[&str]| {
+            Update::Ready(Action::Key {
+                chord: keys.iter().map(|s| (*s).to_owned()).collect(),
+            })
+        };
+
+        for safe in [
+            key_update(&["Enter"]),
+            key_update(&["return"]),
+            key_update(&["kp_enter"]),
+            key_update(&["Backspace"]),
+            key_update(&["Ctrl", "Enter"]),
+            key_update(&["Ctrl", "Backspace"]),
+            Update::Ready(Action::Text("hello\nworld\r\n\x08".into())),
+            Update::SemanticAction {
+                intent: "clipboard_paste".into(),
+                target: "line1\nline2\r\x08".into(),
+                expected_effect: "insert text".into(),
+            },
+        ] {
+            assert!(!requires_review(&safe), "expected no review for {safe:?}");
+            assert!(!single_backspace(&safe));
+        }
+
+        for gated in [
+            key_update(&["Delete"]),
+            key_update(&["del"]),
+            key_update(&["Ctrl", "w"]),
+            key_update(&["Ctrl", "q"]),
+            key_update(&["Cmd", "w"]),
+            key_update(&["Cmd", "q"]),
+            key_update(&["Alt", "F4"]),
+            Update::Ready(Action::Text("abc\x7fdef".into())),
+            Update::Ready(Action::Text("rm -rf /tmp/demo".into())),
+            Update::SemanticAction {
+                intent: "clipboard_paste".into(),
+                target: "abc\x7f".into(),
+                expected_effect: "paste".into(),
+            },
+            Update::Ready(Action::Click {
+                target: Target::Query("确认支付".into()),
+                button: MouseButton::Left,
+                count: 1,
+            }),
+            Update::Ready(Action::Click {
+                target: Target::Query("永久删除".into()),
+                button: MouseButton::Left,
+                count: 1,
+            }),
+        ] {
+            assert!(requires_review(&gated), "expected review for {gated:?}");
+        }
+
+        assert!(protected_entry(&Update::Ready(Action::Text("secret".into()))));
+        assert!(protected_entry(&Update::SemanticAction {
+            intent: "clipboard_paste".into(),
+            target: "secret".into(),
+            expected_effect: String::new(),
+        }));
+    }
+
+    #[test]
+    fn progress_guard_pauses_only_on_tenth_consecutive_ineffective_action() {
+        let mut guard = ProgressGuard::default();
+        for attempt in 1..=9 {
+            assert_eq!(guard.can_defer(), attempt <= 9);
+            assert!(!guard.record(ActionProgress::Compared(false)));
+        }
+        assert!(!guard.can_defer());
+        assert!(guard.record(ActionProgress::Compared(false)));
+
+        let mut reset_guard = ProgressGuard::default();
+        for _ in 0..9 {
+            assert!(!reset_guard.record(ActionProgress::Compared(false)));
+        }
+        assert!(!reset_guard.record(ActionProgress::Compared(true)));
+        assert!(reset_guard.can_defer());
+        for _ in 0..9 {
+            assert!(!reset_guard.record(ActionProgress::Compared(false)));
+        }
+        assert!(reset_guard.record(ActionProgress::Compared(false)));
     }
 }

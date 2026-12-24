@@ -1,0 +1,53 @@
+name: Build Windows Custom
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - "custom/*"
+      - "custom/**"
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    name: Build Windows x86_64 Custom
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-custom-x86_64
+
+      - name: Run gate unit tests
+        run: cargo test --locked --lib --target x86_64-pc-windows-msvc -- control::gate::tests
+
+      - name: Build release binary
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc
+
+      - name: Verify built binary
+        shell: pwsh
+        run: |
+          $bin = "target/x86_64-pc-windows-msvc/release/deskdive.exe"
+          if (-not (Test-Path -LiteralPath $bin)) {
+            throw "Expected binary missing: $bin"
+          }
+          $item = Get-Item -LiteralPath $bin
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $bin).Hash
+          Write-Host "Built binary: $($item.FullName) ($($item.Length) bytes)"
+          Write-Host "SHA256: $hash"
+          & $bin --version
+
+      - name: Upload deskdive.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: deskdive-windows-x86_64-custom
+          path: target/x86_64-pc-windows-msvc/release/deskdive.exe
+          if-no-files-found: error
