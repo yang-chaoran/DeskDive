@@ -1398,16 +1398,6 @@ impl<S: Surfaces> Hud<S> {
         } else if !self.retired {
             self.shared.trail.lock().unwrap().paint(now, &mut cues);
         }
-        let show_reply = self.live
-            && !matches!(state, PillState::Reviewing(_) | PillState::Terminated)
-            && self.context.presentation == HudPresentation::None
-            && !self.chrome.open
-            && self.chrome.view.is_none()
-            && self.replay.is_none()
-            && self.chrome.resolved_style(self.options.style) != HudStyle::TrayOnly;
-        if show_reply {
-            cues.reply = self.reply_text.clone();
-        }
         // The local canvas is updated after splitting off passive annotations.
         if !self.retired
             && *state == PillState::Running
@@ -1521,6 +1511,18 @@ impl<S: Surfaces> Hud<S> {
                     .pill(state, layout, text, self.animation.phase())?,
             );
         }
+        let show_reply = self.live
+            && !matches!(state, PillState::Reviewing(_) | PillState::Terminated)
+            && self.context.presentation == HudPresentation::None
+            && !self.chrome.open
+            && self.chrome.view.is_none()
+            && self.replay.is_none()
+            && self.chrome.resolved_style(self.options.style) != HudStyle::TrayOnly;
+        cues.reply = if show_reply {
+            self.reply_text.clone()
+        } else {
+            None
+        };
         let canvas = self.canvas.as_mut().unwrap();
         let damage = canvas.update(
             &mut self.renderer,
@@ -2390,8 +2392,9 @@ mod integration_tests {
                 .max(0) as u32;
             let start_y = (pill_bottom + 14).min(BOUNDS.height);
             let canvas = hud.canvas.as_ref().unwrap();
+            // Reply card body uses alpha >= 234, whereas Quick Panel ambient shadow is <= 28.
             (start_y..BOUNDS.height).any(|y| {
-                (0..BOUNDS.width).any(|x| canvas.pixels.pixel(x, y).unwrap().alpha() > 0)
+                (0..BOUNDS.width).any(|x| canvas.pixels.pixel(x, y).unwrap().alpha() >= 200)
             })
         };
         assert!(!has_reply_pixels(&hud));
