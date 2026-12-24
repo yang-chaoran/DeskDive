@@ -298,7 +298,7 @@ pub(super) fn line_height(scale: f32) -> u32 {
     ((20. * scale).round() as u32).max(1)
 }
 
-fn wrap_text(
+pub(super) fn wrap_text(
     fonts: &mut FontSystem,
     text: &str,
     width: Option<u32>,
@@ -1459,10 +1459,95 @@ impl Renderer {
                 );
             }
         }
+        if let Some(reply) = cues.reply.as_deref()
+            && let Some(mut card) = layout.reply_card(&mut self.fonts, reply)
+        {
+            card.bounds.x -= workspace.x;
+            card.bounds.y -= workspace.y;
+            card.viewport.x -= workspace.x;
+            card.viewport.y -= workspace.y;
+            self.draw_reply_card(&mut marks, &card);
+        }
         if !cues.paths.is_empty() {
             self.clip_outputs(marks.pixels, workspace, &marks.damage);
         }
         marks.damage
+    }
+
+    fn draw_reply_card(&mut self, marks: &mut Marks<'_>, card: &layout::ReplyCardLayout) {
+        let s = marks.scale;
+        let b = card.bounds;
+        let shadow_pad = (2. * s).round().max(1.) as u32;
+        let shadow_rect = Rect {
+            x: b.x.saturating_sub_unsigned(shadow_pad),
+            y: b.y.saturating_sub_unsigned(shadow_pad / 2),
+            width: b.width + 2 * shadow_pad,
+            height: b.height + 2 * shadow_pad,
+        };
+        if let Some(shadow_path) = rounded(shadow_rect, 16. * s) {
+            marks.mark(&shadow_path, 3.);
+            fill(marks.pixels, &shadow_path, Color::rgba(10, 12, 16, 76));
+        }
+        if let Some(body_path) = rounded(b, 14. * s) {
+            marks.mark(&body_path, 2.);
+            fill(marks.pixels, &body_path, Color::rgba(20, 21, 24, 234));
+            stroke(
+                marks.pixels,
+                &body_path,
+                Color::rgba(116, 116, 119, 195),
+                (1.1 * s).max(1.),
+            );
+        }
+        let bar_w = (3. * s).round().max(2.);
+        let bar_x = (b.x as f32 + (9. * s).round()).min((card.viewport.x - 2) as f32);
+        let bar_top = card.viewport.y as f32 + (2. * s);
+        let bar_h = (card.viewport.height as f32 - 4. * s).max(6. * s);
+        if bar_x >= b.x as f32
+            && let Some(bar_rect) = tiny_skia::Rect::from_xywh(bar_x, bar_top, bar_w, bar_h)
+        {
+            marks
+                .pixels
+                .fill_rect(bar_rect, &paint(ACCENT), Transform::identity(), None);
+        }
+        if card.viewport.width > 0 && card.viewport.height > 0 {
+            let mut buffer = wrap_text(
+                &mut self.fonts,
+                &card.text,
+                Some(card.inner_width),
+                s,
+                Weight::NORMAL,
+            );
+            let mut scroll = buffer.scroll();
+            scroll.vertical = card.scroll_y as f32;
+            buffer.set_size(
+                Some(card.inner_width as f32),
+                Some(card.viewport.height as f32),
+            );
+            buffer.set_scroll(scroll);
+            buffer.shape_until_scroll(&mut self.fonts, false);
+            draw_buffer(
+                (&mut self.fonts, &mut self.cache),
+                marks.pixels,
+                card.viewport,
+                INK,
+                &mut buffer,
+            );
+            if card.overflow_px > 0 {
+                let track_h = card.viewport.height as f32;
+                let total_h = track_h + card.overflow_px as f32;
+                let thumb_h = (track_h * track_h / total_h).max(10. * s).min(track_h);
+                let ratio = (card.scroll_y as f32 / card.overflow_px as f32).clamp(0., 1.);
+                let thumb_y = card.viewport.y as f32 + (track_h - thumb_h) * ratio;
+                let thumb_x = (b.x + b.width as i32) as f32 - (7. * s).round();
+                if let Some(r) =
+                    tiny_skia::Rect::from_xywh(thumb_x, thumb_y, (2. * s).max(1.5), thumb_h)
+                {
+                    marks
+                        .pixels
+                        .fill_rect(r, &paint(MUTED), Transform::identity(), None);
+                }
+            }
+        }
     }
 }
 

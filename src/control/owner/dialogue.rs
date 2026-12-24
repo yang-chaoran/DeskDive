@@ -1333,6 +1333,9 @@ impl Owner {
                     Update::Begin(_) | Update::Delta(_) | Update::Cancelled(_)
                 ))
                 .then(|| envelope.command_id.clone());
+                if tool.is_some() && !self.hud_reply.is_empty() {
+                    self.hud_reply_break_pending = true;
+                }
                 self.submit(
                     envelope,
                     update,
@@ -1444,6 +1447,7 @@ impl Owner {
                 }
             }
             BrainEvent::TextDelta(text) => {
+                self.append_hud_reply(&text);
                 let _ = self.events.send(SessionEvent::Text(text));
             }
         }
@@ -1603,6 +1607,9 @@ impl Owner {
     pub(super) fn partial(&mut self, text: String) {
         if self.status.state != Listening || (text.is_empty() && !self.has_partial) {
             return;
+        }
+        if !text.trim().is_empty() {
+            self.clear_hud_reply();
         }
         self.has_partial = !text.is_empty();
         self.feedback().send(HudCueKind::Partial(text));

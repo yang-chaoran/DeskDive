@@ -270,6 +270,42 @@ pub(super) struct InteractiveLayout {
     pub review: Option<(u64, u64)>,
 }
 
+pub(super) const REPLY_MAX_LOGICAL_WIDTH: f32 = 620.0;
+pub(super) const REPLY_MIN_LOGICAL_WIDTH: f32 = 220.0;
+pub(super) const REPLY_MAX_LINES: usize = 10;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ReplyCardLayout {
+    pub bounds: Rect,
+    pub viewport: Rect,
+    pub text: String,
+    pub inner_width: u32,
+    pub scroll_y: u32,
+    pub overflow_px: u32,
+    pub total_lines: usize,
+    pub visible_lines: usize,
+}
+
+pub(super) fn sanitize_reply_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push('\n');
+            }
+            '\n' => out.push('\n'),
+            '\t' => out.push_str("  "),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out.trim().to_owned()
+}
+
 pub const DEFAULT_TOP_OFFSET: u32 = 18;
 
 fn rect(x: u32, y: u32, width: u32, height: u32) -> Rect {
@@ -767,6 +803,131 @@ impl PillLayout {
         }
     }
 
+    pub(super) fn reply_card(
+        &self,
+        fonts: &mut FontSystem,
+        raw_text: &str,
+    ) -> Option<ReplyCardLayout> {
+        let text = sanitize_reply_text(raw_text);
+        if text.is_empty() || self.host.width < 40 || self.host.height < 28 {
+            return None;
+        }
+        let s = self.scale;
+        let px = |n: f32| (n * s).round() as u32;
+        let gap = (10. * s).round() as i32;
+        let edge = px(12.).min(self.host.width / 16).min(self.host.height / 16);
+        let usable_w = self.host.width.saturating_sub(2 * edge).max(1);
+        let usable_h = self.host.height.saturating_sub(2 * edge).max(1);
+
+        let pad_left = px(18.).min(usable_w / 6);
+        let pad_right = px(16.).min(usable_w / 6);
+        let pad_y = px(12.).min(usable_h / 6);
+        let max_card_w = px(REPLY_MAX_LOGICAL_WIDTH).min(usable_w).max(1);
+        let min_card_w = px(REPLY_MIN_LOGICAL_WIDTH).min(max_card_w);
+        let max_inner_w = max_card_w.saturating_sub(pad_left + pad_right).max(1);
+
+        let buffer = render::wrap_text(fonts, &text, Some(max_inner_w), s, Weight::NORMAL);
+        let line_h = render::line_height(s);
+        let mut line_tops = Vec::<u32>::new();
+        let mut line_bottoms = Vec::<u32>::new();
+        let mut natural_w = 0_u32;
+        for run in buffer.layout_runs() {
+            natural_w = natural_w.max(run.line_w.ceil() as u32);
+            line_tops.push(run.line_top.floor().max(0.) as u32);
+            line_bottoms.push((run.line_top + run.line_height).ceil().max(0.) as u32);
+        }
+        let total_lines = line_tops.len().max(1);
+        let total_text_h = line_bottoms.last().copied().unwrap_or(line_h).max(line_h);
+
+        let card_w = if total_lines > 1 {
+            max_card_w
+        } else {
+            (natural_w.min(max_inner_w) + pad_left + pad_right + px(6.)).clamp(min_card_w, max_card_w)
+        };
+        let inner_width = if total_lines > 1 {
+            max_inner_w
+        } else {
+            card_w.saturating_sub(pad_left + pad_right).max(1)
+        };
+
+        let host_line_cap = (usable_h.saturating_sub(2 * pad_y) / line_h).max(1) as usize;
+        let max_lines = REPLY_MAX_LINES.min(host_line_cap).max(1);
+        let visible_lines = total_lines.min(max_lines);
+        let scroll_y = if total_lines > visible_lines {
+            line_tops[total_lines - visible_lines]
+        } else {
+            0
+        };
+        let visible_text_h = total_text_h
+            .saturating_sub(scroll_y)
+            .min((visible_lines as u32) * line_h)
+            .max(line_h.min(usable_h.saturating_sub(2 * pad_y).max(1)));
+        let overflow_px = total_text_h.saturating_sub(visible_text_h);
+        let card_h = (visible_text_h + 2 * pad_y).min(usable_h).max(1);
+
+        let b = self.bounds;
+        let min_x = self.host.x.saturating_add_unsigned(edge);
+        let max_x = self
+            .host
+            .x
+            .saturating_add_unsigned(self.host.width.saturating_sub(edge).saturating_sub(card_w))
+            .max(min_x);
+        let host_right = self.host.x.saturating_add_unsigned(self.host.width);
+        let pill_right = b.x.saturating_add_unsigned(b.width);
+        let near = px(48.) as i32;
+        let raw_x = if b.x <= self.host.x.saturating_add(near)
+            && pill_right < host_right.saturating_sub(near)
+        {
+            b.x
+        } else if pill_right >= host_right.saturating_sub(near)
+            && b.x > self.host.x.saturating_add(near)
+        {
+            pill_right.saturating_sub_unsigned(card_w)
+        } else {
+            b.x.saturating_add((b.width as i32 - card_w as i32) / 2)
+        };
+        let x = raw_x.clamp(min_x, max_x);
+
+        let min_y = self.host.y.saturating_add_unsigned(edge);
+        let max_y = self
+            .host
+            .y
+            .saturating_add_unsigned(self.host.height.saturating_sub(edge).saturating_sub(card_h))
+            .max(min_y);
+        let below_y = b.y.saturating_add_unsigned(b.height).saturating_add(gap);
+        let above_y = b.y.saturating_sub_unsigned(card_h).saturating_sub(gap);
+        let y = if below_y <= max_y {
+            below_y
+        } else if above_y >= min_y {
+            above_y
+        } else {
+            below_y.clamp(min_y, max_y)
+        };
+
+        let bounds = Rect {
+            x,
+            y,
+            width: card_w,
+            height: card_h,
+        };
+        let viewport = Rect {
+            x: x.saturating_add_unsigned(pad_left),
+            y: y.saturating_add_unsigned(pad_y),
+            width: card_w.saturating_sub(pad_left + pad_right).max(1),
+            height: card_h.saturating_sub(2 * pad_y).max(1),
+        };
+        Some(ReplyCardLayout {
+            bounds,
+            viewport,
+            text,
+            inner_width,
+            scroll_y,
+            overflow_px,
+            total_lines,
+            visible_lines,
+        })
+    }
+
     pub(super) fn interactive(&self, state: &PillState) -> InteractiveLayout {
         let local_and_screen = |r: Rect| {
             (
@@ -1111,5 +1272,94 @@ mod tests {
         assert!(b.x >= host.x && b.x + b.width as i32 <= host.x + host.width as i32);
         assert!(b.y >= layout.bounds.y + layout.bounds.height as i32);
         assert!(b.y + b.height as i32 <= host.y + host.height as i32);
+    }
+
+    #[test]
+    fn reply_card_positions_below_pill_at_4k_175x_and_clamps_to_screen_bounds() {
+        let host = Rect {
+            x: 0,
+            y: 0,
+            width: 3840,
+            height: 2160,
+        };
+        let s = Scene {
+            pill: PillState::Running,
+            bounds: host,
+            ..scene()
+        };
+        let mut fonts = render::font_system();
+        let layout = PillLayout::live_with_fonts(
+            &s,
+            host,
+            HudOptions {
+                top_offset: 18,
+                scale: Some(1.75),
+                ..Default::default()
+            },
+            &HudPresentation::None,
+            &mut fonts,
+        );
+        assert!(layout.reply_card(&mut fonts, "   \n\t  ").is_none());
+
+        let short = layout
+            .reply_card(&mut fonts, "已为你打开浏览器并搜索今日天气。")
+            .expect("short Chinese reply card");
+        assert!(short.bounds.y >= layout.bounds.y + layout.bounds.height as i32 + 16);
+        assert!(short.bounds.x >= host.x);
+        assert!(short.bounds.x + short.bounds.width as i32 <= host.x + host.width as i32);
+        assert!(short.bounds.width <= (REPLY_MAX_LOGICAL_WIDTH * 1.75).round() as u32);
+        assert_eq!(short.scroll_y, 0);
+        assert_eq!(short.overflow_px, 0);
+
+        // Right-anchored pill clamps card cleanly inside right display edge
+        let mut right_layout = layout.clone();
+        right_layout.place_pill(18, Some(HudAnchor::TopRight), None);
+        let paragraph = "这是一段用于验证四K一点七五倍缩放下简体中文自动换行与右边界钳位表现的较长回复内容。".repeat(3);
+        let right_card = right_layout
+            .reply_card(&mut fonts, &paragraph)
+            .expect("wrapped Chinese reply card");
+        assert!(right_card.total_lines >= 2);
+        assert!(right_card.bounds.x >= host.x + 20);
+        assert!(
+            right_card.bounds.x + right_card.bounds.width as i32 <= host.x + host.width as i32 - 20
+        );
+    }
+
+    #[test]
+    fn reply_card_caps_visible_lines_and_auto_scrolls_to_latest_tail() {
+        let host = Rect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let s = Scene {
+            pill: PillState::Listening,
+            bounds: host,
+            ..scene()
+        };
+        let mut fonts = render::font_system();
+        let layout = PillLayout::live_with_fonts(
+            &s,
+            host,
+            HudOptions {
+                scale: Some(1.0),
+                ..Default::default()
+            },
+            &HudPresentation::None,
+            &mut fonts,
+        );
+        let long_text = (1..=18)
+            .map(|i| format!("第 {i} 行：正在执行多步桌面视觉分析与结果汇报"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let card = layout
+            .reply_card(&mut fonts, &long_text)
+            .expect("long reply card");
+        assert_eq!(card.total_lines, 18);
+        assert_eq!(card.visible_lines, REPLY_MAX_LINES);
+        assert!(card.scroll_y > 0);
+        assert!(card.overflow_px > 0);
+        assert!(card.bounds.height <= (REPLY_MAX_LINES as u32) * render::line_height(1.0) + 32);
     }
 }

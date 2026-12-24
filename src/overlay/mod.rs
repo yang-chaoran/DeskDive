@@ -611,6 +611,7 @@ pub trait Overlay: Send + Sync {
     /// Stop accepting cues from a cancelled turn before input cleanup awaits.
     fn invalidate_feedback(&self, _generation_id: u64) {}
     fn feedback(&self, _cue: HudCue) {}
+    fn set_reply_text(&self, _text: Option<std::sync::Arc<str>>) {}
     fn set_motion_trail(&self, _enabled: bool) {}
     fn start_visual_replay(
         &self,

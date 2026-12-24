@@ -158,6 +158,8 @@ struct Shared {
     minimum_generation: Arc<AtomicU64>,
     feedback: Arc<Mutex<FeedbackInbox>>,
     trail: Arc<Mutex<MotionTrail>>,
+    reply_text: Arc<Mutex<Option<Arc<str>>>>,
+    reply_gen: Arc<AtomicU64>,
     diagnostics: Arc<Mutex<Option<(f32, CaptureStrategy)>>>,
 }
 
@@ -487,6 +489,22 @@ impl Overlay for NativeOverlay {
         self.shared.trail.lock().unwrap().enable(enabled);
         self.wake();
     }
+    fn set_reply_text(&self, text: Option<Arc<str>>) {
+        let clean = text.filter(|s| !s.trim().is_empty());
+        let changed = {
+            let mut slot = self.shared.reply_text.lock().unwrap();
+            if *slot == clean {
+                false
+            } else {
+                *slot = clean;
+                true
+            }
+        };
+        if changed {
+            self.shared.reply_gen.fetch_add(1, Ordering::Release);
+            self.wake();
+        }
+    }
     fn start_visual_replay(&self, steps: HistorySteps) -> BoxFuture<'_, ResultOf<()>> {
         self.request(Command::Replay(steps))
     }
@@ -562,6 +580,8 @@ struct Hud<S> {
     countdown: Option<String>,
     expired_presentation: Option<u64>,
     last_panel_gen: Option<u64>,
+    reply_text: Option<Arc<str>>,
+    seen_reply_gen: u64,
     options: HudOptions,
 }
 
@@ -617,6 +637,8 @@ impl<S: Surfaces> Hud<S> {
             countdown: None,
             expired_presentation: None,
             last_panel_gen: Some(0),
+            reply_text: None,
+            seen_reply_gen: 0,
             options,
             shared,
             context: HudContext::default(),
@@ -1085,7 +1107,9 @@ impl<S: Surfaces> Hud<S> {
         let now = Instant::now();
         let full = self.deferred;
         let retired = self.retire_cues();
-        let changed = self.live && !self.retired && self.accept_pending(self.context.generation_id);
+        let reply_changed = self.sync_reply();
+        let changed = (self.live && !self.retired && self.accept_pending(self.context.generation_id))
+            || reply_changed;
         self.pending_remap |= !self.mapped;
         let due = self.chrome.motion.next.is_some_and(|at| now >= at);
         if full
@@ -1102,6 +1126,20 @@ impl<S: Surfaces> Hud<S> {
         self.deferred = false;
         self.set_mapped(true)?;
         self.acknowledge_layout()
+    }
+
+    fn sync_reply(&mut self) -> bool {
+        let gen = self.shared.reply_gen.load(Ordering::Acquire);
+        if gen == self.seen_reply_gen {
+            return false;
+        }
+        let next = self.shared.reply_text.lock().unwrap().clone();
+        self.seen_reply_gen = self.shared.reply_gen.load(Ordering::Acquire);
+        if self.reply_text != next {
+            self.reply_text = next;
+            return true;
+        }
+        false
     }
 
     fn accept_pending(&mut self, generation: u64) -> bool {
@@ -1288,6 +1326,7 @@ impl<S: Surfaces> Hud<S> {
         self.workspace = workspace;
         self.layout = Some(layout);
         self.scene = Some(scene);
+        self.sync_reply();
         self.next_frame = now + FRAME;
         let upload_canvas = full || self.deferred || self.windows.take_canvas_reset();
         // The retained pixels may already differ from the server's copy.
@@ -1358,6 +1397,16 @@ impl<S: Surfaces> Hud<S> {
             cues = Cues::default();
         } else if !self.retired {
             self.shared.trail.lock().unwrap().paint(now, &mut cues);
+        }
+        let show_reply = self.live
+            && !matches!(state, PillState::Reviewing(_) | PillState::Terminated)
+            && self.context.presentation == HudPresentation::None
+            && !self.chrome.open
+            && self.chrome.view.is_none()
+            && self.replay.is_none()
+            && self.chrome.resolved_style(self.options.style) != HudStyle::TrayOnly;
+        if show_reply {
+            cues.reply = self.reply_text.clone();
         }
         // The local canvas is updated after splitting off passive annotations.
         if !self.retired
@@ -2027,6 +2076,8 @@ impl<S: Surfaces> Hud<S> {
     ) -> ResultOf<()> {
         let partial = self.windows.supports_partial_canvas_updates();
         let live = self.live && !self.retired;
+        let reply_changed = self.sync_reply();
+        repaint |= reply_changed;
         let pending = live && self.shared.feedback.lock().unwrap().has_pending();
         let trail = live && self.shared.trail.lock().unwrap().has_samples();
         let expanding = self.expanding_since.is_some() && now >= self.next_frame;
@@ -2320,5 +2371,78 @@ mod integration_tests {
         hud.windows.fail = true;
         assert!(hud.present_context(review, Some(context)).is_err());
         assert!(hud.windows.hit.is_none());
+    }
+
+    #[test]
+    fn reply_card_paints_on_canvas_persists_after_finish_and_hides_on_review_or_clear() {
+        let mut hud = Hud::new(Display::default(), Events::default());
+        let ctx = HudContext {
+            generation_id: 1,
+            ..Default::default()
+        };
+        hud.present_context(scene(PillState::Running), Some(ctx.clone()))
+            .unwrap();
+
+        let has_reply_pixels = |hud: &Hud<Display>| -> bool {
+            let layout = hud.layout.as_ref().unwrap();
+            let pill_bottom = (layout.bounds.y + layout.bounds.height as i32)
+                .saturating_sub(BOUNDS.y)
+                .max(0) as u32;
+            let start_y = (pill_bottom + 14).min(BOUNDS.height);
+            let canvas = hud.canvas.as_ref().unwrap();
+            (start_y..BOUNDS.height).any(|y| {
+                (0..BOUNDS.width).any(|x| canvas.pixels.pixel(x, y).unwrap().alpha() > 0)
+            })
+        };
+        assert!(!has_reply_pixels(&hud));
+
+        // Stream reply text while Running
+        *hud.shared.reply_text.lock().unwrap() =
+            Some(Arc::from("已为你找到桌面图标并完成点击操作。"));
+        hud.shared.reply_gen.fetch_add(1, Ordering::Release);
+        hud.poll().unwrap();
+        assert!(has_reply_pixels(&hud));
+
+        // Finish turn into Listening: reply card stays visible on screen
+        hud.request(Command::Finish(scene(PillState::Listening), ctx.clone()))
+            .unwrap();
+        assert!(has_reply_pixels(&hud));
+
+        // DesktopReview confirmation card temporarily hides reply card
+        let prompt = ReviewPrompt {
+            review_id: 9,
+            presentation_id: 99,
+            deadline: Instant::now() + Duration::from_secs(30),
+            details: ReviewDetails::from_summary("Delete file"),
+        };
+        let review_ctx = HudContext {
+            generation_id: 1,
+            presentation: HudPresentation::Trusted(TrustedPresentation::DesktopReview {
+                prompt: prompt.clone(),
+                preview: None,
+            }),
+            ..Default::default()
+        };
+        hud.present_context(scene(PillState::Reviewing(prompt)), Some(review_ctx))
+            .unwrap();
+        assert!(!has_reply_pixels(&hud));
+
+        // Dismissing review restores reply card
+        hud.request(Command::ClearTrusted(99)).unwrap();
+        assert!(has_reply_pixels(&hud));
+
+        // Expanding Quick Panel hides reply card; closing Quick Panel restores it
+        hud.request(Command::TogglePanel).unwrap();
+        assert!(hud.chrome.open);
+        assert!(!has_reply_pixels(&hud));
+        hud.request(Command::TogglePanel).unwrap();
+        assert!(!hud.chrome.open);
+        assert!(has_reply_pixels(&hud));
+
+        // New topic clears reply text -> canvas pixels below pill return to transparent
+        *hud.shared.reply_text.lock().unwrap() = None;
+        hud.shared.reply_gen.fetch_add(1, Ordering::Release);
+        hud.poll().unwrap();
+        assert!(!has_reply_pixels(&hud));
     }
 }

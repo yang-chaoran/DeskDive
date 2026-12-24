@@ -26,8 +26,10 @@ jobs:
         with:
           key: windows-custom-x86_64
 
-      - name: Run gate unit tests
-        run: cargo test --locked --lib --target x86_64-pc-windows-msvc -- control::gate::tests
+      - name: Run gate and HUD reply card unit tests
+        run: |
+          cargo test --locked --lib --target x86_64-pc-windows-msvc -- control::gate::tests
+          cargo test --locked --lib --target x86_64-pc-windows-msvc -- reply_card
 
       - name: Build release binary
         run: cargo build --release --locked --target x86_64-pc-windows-msvc

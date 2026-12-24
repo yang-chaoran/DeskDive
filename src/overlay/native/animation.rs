@@ -202,6 +202,7 @@ pub(in crate::overlay) struct Cues {
     pub drag: Option<(Point, Point)>,
     pub ripple: Option<(Point, f32)>,
     pub shortcut: Option<String>,
+    pub reply: Option<std::sync::Arc<str>>,
 }
 
 #[derive(Default)]
@@ -415,9 +416,9 @@ impl Canvas {
         layout: &PillLayout,
         chrome: &Chrome,
     ) -> Vec<Rect> {
-        // Only shortcut badges are positioned relative to the HUD. Moving the
-        // companion cannot dirty a stationary pointer or a pinned target.
-        let dock = if cues.shortcut.is_some() {
+        // Shortcut badges and reply cards are positioned relative to the HUD.
+        // Moving the companion cannot dirty a stationary pointer or a pinned target.
+        let dock = if cues.shortcut.is_some() || cues.reply.is_some() {
             layout.bounds
         } else {
             layout.host

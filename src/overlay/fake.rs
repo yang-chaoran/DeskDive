@@ -39,6 +39,7 @@ struct State {
     scene: Option<Scene>,
     presentation: HudPresentation,
     notice: Option<crate::i18n::MsgKey>,
+    reply_text: Option<Arc<str>>,
     hides: usize,
     options: HudOptions,
     chrome: Chrome,
@@ -86,6 +87,10 @@ impl FakeOverlay {
 
     pub fn presentation(&self) -> HudPresentation {
         self.state.lock().unwrap().presentation.clone()
+    }
+
+    pub fn reply_text(&self) -> Option<Arc<str>> {
+        self.state.lock().unwrap().reply_text.clone()
     }
 
     fn show(&self, scene: Scene, context: HudContext, live: bool) {
@@ -359,6 +364,9 @@ impl Overlay for FakeOverlay {
     }
     fn set_companion_outcome(&self, v: crate::control::CommandOutcome) {
         self.state.lock().unwrap().chrome.motion.done = v.is_success().then(Instant::now);
+    }
+    fn set_reply_text(&self, text: Option<Arc<str>>) {
+        self.state.lock().unwrap().reply_text = text.filter(|s| !s.trim().is_empty());
     }
     fn panel_actions(&self) -> BoxStream<'static, PanelAction> {
         self.actions.stream()

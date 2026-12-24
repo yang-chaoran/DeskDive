@@ -105,6 +105,7 @@ impl Owner {
         let drained = self.interrupt(next_state).await;
         self.takeover_until = takeover;
         drained?;
+        self.clear_hud_reply();
         self.spending_limit_reached();
         self.review_ctrl = false;
         self.progress = gate::ProgressGuard::default();
@@ -262,6 +263,9 @@ impl Owner {
         state: SessionState,
         cause: ControlError,
     ) -> Result<(), ControlError> {
+        if matches!(state, Terminated | Editing) {
+            self.clear_hud_reply();
+        }
         if matches!(state, Paused | Terminated | Editing) {
             self.authority.revoke();
             self.voice_grant = None;
@@ -442,8 +446,39 @@ impl Owner {
         }
     }
 
+    pub(super) fn append_hud_reply(&mut self, delta: &str) {
+        if delta.is_empty() {
+            return;
+        }
+        if self.hud_reply_break_pending {
+            self.hud_reply_break_pending = false;
+            if !self.hud_reply.is_empty() && !self.hud_reply.ends_with('\n') {
+                self.hud_reply.push('\n');
+            }
+        }
+        const MAX_HUD_REPLY_BYTES: usize = 8192;
+        self.hud_reply.push_str(delta);
+        if self.hud_reply.len() > MAX_HUD_REPLY_BYTES {
+            let mut cut = self.hud_reply.len() - MAX_HUD_REPLY_BYTES;
+            while cut < self.hud_reply.len() && !self.hud_reply.is_char_boundary(cut) {
+                cut += 1;
+            }
+            self.hud_reply.drain(..cut);
+        }
+        let snapshot =
+            (!self.hud_reply.trim().is_empty()).then(|| Arc::<str>::from(self.hud_reply.as_str()));
+        self.overlay.set_reply_text(snapshot);
+    }
+
+    pub(super) fn clear_hud_reply(&mut self) {
+        self.hud_reply.clear();
+        self.hud_reply_break_pending = false;
+        self.overlay.set_reply_text(None);
+    }
+
     pub(super) fn begin_turn(&mut self) {
         if self.turn.is_none() {
+            self.clear_hud_reply();
             self.still_notice = None;
             self.turn = Some(Turn {
                 still_requested: false,
@@ -765,5 +800,80 @@ fn step_disposition(
         Err(ControlError::Blocked(_)) => D::Blocked,
         Err(ControlError::Model(ModelError::Cancelled)) => D::Cancelled,
         Err(_) => D::Failed,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        desktop::FakeDesktop,
+        models::routing::{RoutingConfig, build_models},
+        overlay::FakeOverlay,
+    };
+
+    #[tokio::test]
+    async fn reply_card_owner_lifecycle_persists_after_settle_and_clears_on_new_turn_or_stop() {
+        let desktop = Arc::new(FakeDesktop::new());
+        let fake_overlay = Arc::new(FakeOverlay::new());
+        let overlay: Arc<dyn Overlay> = fake_overlay.clone();
+        let models = build_models(&RoutingConfig::default()).unwrap();
+        let mut owner = Owner::new(
+            ControlConfig::default(),
+            desktop,
+            overlay,
+            None,
+            models,
+            ControlRuntime::default(),
+        );
+
+        // Turn 1 starts and streams text across two tool steps
+        owner.begin_turn();
+        owner.status.state = Running;
+        assert!(fake_overlay.reply_text().is_none());
+
+        owner.append_hud_reply("已定位搜索框");
+        assert_eq!(fake_overlay.reply_text().as_deref(), Some("已定位搜索框"));
+
+        owner.hud_reply_break_pending = true;
+        owner.append_hud_reply("今日北京天气：晴 18°C。");
+        assert_eq!(
+            fake_overlay.reply_text().as_deref(),
+            Some("已定位搜索框\n今日北京天气：晴 18°C。")
+        );
+
+        // Turn 1 finishes normally into Ready: reply MUST remain visible on screen
+        owner.settle_turn().await;
+        assert_eq!(owner.status.state, Ready);
+        assert_eq!(
+            fake_overlay.reply_text().as_deref(),
+            Some("已定位搜索框\n今日北京天气：晴 18°C。")
+        );
+
+        // Starting Turn 2 (new topic) automatically clears previous reply
+        owner.begin_turn();
+        assert!(fake_overlay.reply_text().is_none());
+
+        // Spoken partial transcript in Listening state also clears previous reply
+        owner.append_hud_reply("上一轮停留回复");
+        owner.settle_turn().await;
+        owner.status.state = Listening;
+        owner.partial(String::new());
+        assert_eq!(fake_overlay.reply_text().as_deref(), Some("上一轮停留回复"));
+        owner.partial("帮我打开记事本".into());
+        assert!(fake_overlay.reply_text().is_none());
+
+        // Session reset clears reply
+        owner.append_hud_reply("待重置回复");
+        owner
+            .reset_session(SessionResetReason::UserRequested)
+            .await
+            .unwrap();
+        assert!(fake_overlay.reply_text().is_none());
+
+        // Stop / double-Escape (Terminated) clears reply
+        owner.append_hud_reply("运行中回复");
+        owner.interrupt(Terminated).await.unwrap();
+        assert!(fake_overlay.reply_text().is_none());
     }
 }
