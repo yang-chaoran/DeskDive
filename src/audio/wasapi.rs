@@ -14,6 +14,41 @@ use super::{
 
 type Frames = mpsc::Sender<Result<Pcm, AudioError>>;
 
+pub(super) struct IsolatedStream {
+    _stop: std::sync::mpsc::SyncSender<()>,
+}
+
+/// Open and host a WASAPI stream on a dedicated virgin OS thread rather than
+/// Tokio's shared `spawn_blocking` pool. Blocking pool threads can be locked
+/// into STA (`COINIT_APARTMENTTHREADED`) by earlier `ShellExecuteExW` / Win32
+/// shell calls, causing `cpal`'s `CoInitializeEx(COINIT_MULTITHREADED)` to fail
+/// with `RPC_E_CHANGED_MODE` (`os error -2147417850`).
+pub(super) async fn open_isolated<S: 'static>(
+    name: &'static str,
+    build: impl FnOnce() -> Result<S, Error> + Send + 'static,
+) -> Result<IsolatedStream, Error> {
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<(), Error>>();
+    let (stop_tx, stop_rx) = std::sync::mpsc::sync_channel::<()>(0);
+    std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || match build() {
+            Ok(stream) => {
+                if ready_tx.send(Ok(())).is_ok() {
+                    let _ = stop_rx.recv();
+                }
+                drop(stream);
+            }
+            Err(error) => {
+                let _ = ready_tx.send(Err(error));
+            }
+        })
+        .map_err(|e| Error::with_message(ErrorKind::Other, e.to_string()))?;
+    ready_rx
+        .await
+        .map_err(|e| Error::with_message(ErrorKind::Other, e.to_string()))??;
+    Ok(IsolatedStream { _stop: stop_tx })
+}
+
 pub(super) async fn capture(
     tx: Frames,
     tap: Option<Arc<AudioTap>>,
@@ -25,9 +60,10 @@ pub(super) async fn capture(
             let tx = tx.clone();
             let tap = tap.clone();
             async move {
-                tokio::task::spawn_blocking(move || microphone(tx, events, tap, stalled))
-                    .await
-                    .map_err(|e| Error::with_message(ErrorKind::Other, e.to_string()))?
+                open_isolated("deskdive-wasapi-mic", move || {
+                    microphone(tx, events, tap, stalled)
+                })
+                .await
             }
         },
         move |next| {
@@ -339,5 +375,87 @@ mod tests {
         .unwrap();
         assert_eq!(selected, range(SampleFormat::I16).with_max_sample_rate());
         assert_eq!(tried, [native, selected]);
+    }
+
+    #[test]
+    fn open_isolated_avoids_rpc_e_changed_mode_when_tokio_blocking_pool_is_sta() {
+        use cpal::traits::HostTrait;
+        use std::ptr::null;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use windows_sys::Win32::System::Com::{
+            COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize,
+        };
+
+        const RPC_E_CHANGED_MODE: i32 = 0x8001_0106_u32 as i32; // -2147417850
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            // Poison the sole Tokio blocking worker thread with STA COM mode,
+            // reproducing ShellExecuteExW / Win32 shell extension residue.
+            let (blocking_tid, mta_on_sta_hr) = tokio::task::spawn_blocking(|| {
+                let sta_hr = unsafe { CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) };
+                assert!(sta_hr >= 0, "STA init failed: {sta_hr:#x}");
+                let mta_hr = unsafe { CoInitializeEx(null(), COINIT_MULTITHREADED as u32) };
+                (std::thread::current().id(), mta_hr)
+            })
+            .await
+            .unwrap();
+            assert_eq!(mta_on_sta_hr, RPC_E_CHANGED_MODE);
+
+            let dropped = Arc::new(AtomicBool::new(false));
+            let dropped_flag = dropped.clone();
+            let (opened_tx, opened_rx) = std::sync::mpsc::sync_channel(1);
+
+            struct Guard {
+                created_on: std::thread::ThreadId,
+                dropped: Arc<AtomicBool>,
+            }
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    assert_eq!(std::thread::current().id(), self.created_on);
+                    unsafe { CoUninitialize() };
+                    self.dropped.store(true, Ordering::Release);
+                }
+            }
+
+            let isolated = open_isolated("deskdive-wasapi-sta-test", move || {
+                let tid = std::thread::current().id();
+                let hr = unsafe { CoInitializeEx(null(), COINIT_MULTITHREADED as u32) };
+                assert!(
+                    hr == 0 || hr == 1,
+                    "Expected clean S_OK/S_FALSE MTA init, got {hr:#x}"
+                );
+                // Probing cpal WASAPI host on this clean MTA thread must never hit -2147417850
+                let _ = cpal::default_host().default_input_device();
+                let _ = opened_tx.send(tid);
+                Ok(Guard {
+                    created_on: tid,
+                    dropped: dropped_flag,
+                })
+            })
+            .await
+            .expect("isolated WASAPI open should succeed despite STA blocking pool");
+
+            let isolated_tid = opened_rx.recv().unwrap();
+            assert_ne!(isolated_tid, blocking_tid);
+            assert!(!dropped.load(Ordering::Acquire));
+
+            drop(isolated);
+            for _ in 0..50 {
+                if dropped.load(Ordering::Acquire) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(
+                dropped.load(Ordering::Acquire),
+                "stream must drop cleanly on its dedicated OS thread"
+            );
+        });
     }
 }

@@ -26,12 +26,20 @@ jobs:
         with:
           key: windows-custom-x86_64
 
-      - name: Run gate, intervention, launcher alias, and HUD reply card unit tests
+      - name: Run gate, intervention, verify budget, i18n, WASAPI, launcher alias, and HUD reply card unit tests
         shell: pwsh
         run: |
           cargo test --locked --lib --target x86_64-pc-windows-msvc -- control::gate::tests
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --lib --target x86_64-pc-windows-msvc -- control::work::tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked --lib --target x86_64-pc-windows-msvc -- control::owner::intervention::tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --lib --target x86_64-pc-windows-msvc -- i18n::tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --lib --target x86_64-pc-windows-msvc -- audio::native::tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --lib --target x86_64-pc-windows-msvc -- audio::native::wasapi::tests
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked --lib --target x86_64-pc-windows-msvc -- desktop::win32_plan::tests
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

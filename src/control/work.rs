@@ -37,6 +37,11 @@ pub(super) struct Work {
     pub last: Option<Observation>,
 }
 
+pub(super) const VERIFY_MISS_LIMIT: u8 = 10;
+
+pub(super) const VERIFY_EXHAUSTED_REASON: &str =
+    "Paused after ten unsuccessful verifications";
+
 // A sequence of inconclusive tool results must not drive an unbounded
 // re-plan / re-apply loop, even if the model varies its proposed coordinates.
 #[derive(Default)]
@@ -51,10 +56,12 @@ impl VerifyBudget {
                 verdict: Verdict::Confirmed { .. },
                 ..
             })) => self.misses = 0,
-            Ok(ResultMsg::Verified(_) | ResultMsg::AppliedUnverified { .. }) => self.misses += 1,
+            Ok(ResultMsg::Verified(_) | ResultMsg::AppliedUnverified { .. }) => {
+                self.misses = self.misses.saturating_add(1);
+            }
             _ => return false,
         }
-        self.misses >= 3
+        self.misses >= VERIFY_MISS_LIMIT
     }
 }
 
@@ -829,5 +836,72 @@ pub(super) fn executed(receipt: Receipt, grounding: Option<Duration>) -> ResultM
             execution: receipt.completed_at.duration_since(receipt.started_at),
         },
         receipt,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_receipt() -> Receipt {
+        let now = Instant::now();
+        Receipt {
+            observation_id: 1,
+            started_at: now,
+            completed_at: now,
+        }
+    }
+
+    #[test]
+    fn verify_budget_allows_nine_misses_resets_on_confirmed_and_halts_on_tenth() {
+        let mut budget = VerifyBudget::default();
+        let uncertain = || {
+            Ok(ResultMsg::Verified(Evidence {
+                observation_id: 1,
+                verdict: Verdict::Uncertain {
+                    reason: "uncertain".into(),
+                },
+                elapsed: Duration::from_millis(5),
+            }))
+        };
+        let unverified = || {
+            Ok(ResultMsg::AppliedUnverified {
+                receipt: sample_receipt(),
+                reason: "unverified".into(),
+            })
+        };
+        let confirmed = || {
+            Ok(ResultMsg::Verified(Evidence {
+                observation_id: 1,
+                verdict: Verdict::Confirmed {
+                    reason: "confirmed".into(),
+                },
+                elapsed: Duration::from_millis(5),
+            }))
+        };
+
+        for i in 1..VERIFY_MISS_LIMIT {
+            let msg = if i % 2 == 0 {
+                unverified()
+            } else {
+                uncertain()
+            };
+            assert!(!budget.exhausted(&msg), "miss {i} should not halt");
+        }
+
+        // A confirmed verification resets the consecutive miss streak to 0
+        assert!(!budget.exhausted(&confirmed()));
+
+        // Executed and Failed messages neither increment nor trip VerifyBudget
+        assert!(!budget.exhausted(&Ok(executed(sample_receipt(), None))));
+        assert!(!budget.exhausted(&Ok(ResultMsg::Failed("err".into()))));
+
+        for i in 1..VERIFY_MISS_LIMIT {
+            assert!(!budget.exhausted(&uncertain()), "post-reset miss {i}");
+        }
+        assert!(
+            budget.exhausted(&unverified()),
+            "10th consecutive miss must halt"
+        );
     }
 }

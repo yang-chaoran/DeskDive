@@ -1014,7 +1014,7 @@ impl Owner {
                     Some(gate::INEFFECTIVE_REASON)
                 } else if self.verify_budget.exhausted(&result) {
                     self.status.pause_cause = Some(PauseCause::NoProgress);
-                    Some("Paused after three unsuccessful verifications")
+                    Some(work::VERIFY_EXHAUSTED_REASON)
                 } else if matches!(result, Err(ControlError::Desktop(DesktopError::Cancelled))) {
                     Some("Desktop action cancelled")
                 } else {

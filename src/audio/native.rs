@@ -333,6 +333,22 @@ fn report_capture_error(error: cpal::Error, events: &mpsc::Sender<CaptureEvent>)
 
 impl Player {
     fn open(tap: Option<Arc<AudioTap>>) -> Result<Self, AudioError> {
+        #[cfg(target_os = "windows")]
+        {
+            // Isolate WASAPI output stream initialization from caller threads
+            // that may have initialized COM in STA mode (RPC_E_CHANGED_MODE).
+            return std::thread::Builder::new()
+                .name("deskdive-wasapi-out".into())
+                .spawn(move || Self::open_direct(tap))
+                .map_err(unavailable)?
+                .join()
+                .map_err(|_| unavailable("WASAPI output open thread panicked"))?;
+        }
+        #[cfg(not(target_os = "windows"))]
+        Self::open_direct(tap)
+    }
+
+    fn open_direct(tap: Option<Arc<AudioTap>>) -> Result<Self, AudioError> {
         let device = cpal::default_host()
             .default_output_device()
             .ok_or_else(|| unavailable(std::io::ErrorKind::NotFound))?;
@@ -560,5 +576,27 @@ mod tests {
         let error = cpal::Error::new(cpal::ErrorKind::DeviceNotAvailable);
         report_capture_error(error.clone(), &failed);
         assert_eq!(errors.try_recv(), Ok(Err(error)));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn player_open_is_immune_to_caller_sta_com_mode() {
+        use std::ptr::null;
+        use windows_sys::Win32::System::Com::{
+            COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize,
+        };
+
+        let hr = unsafe { CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) };
+        let result = Player::open(None);
+        if hr >= 0 {
+            unsafe { CoUninitialize() };
+        }
+        if let Err(error) = result {
+            let text = error.to_string();
+            assert!(
+                !text.contains("-2147417850") && !text.contains("80010106"),
+                "Unexpected RPC_E_CHANGED_MODE in Player::open: {text}"
+            );
+        }
     }
 }
