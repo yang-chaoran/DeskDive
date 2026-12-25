@@ -230,6 +230,7 @@ mod tests {
             owner
                 .input(InputEvent {
                     at: t0 + Duration::from_millis(offset_ms),
+                    server_time_ms: None,
                     source: InputSource::Physical,
                     kind,
                 })
@@ -249,6 +250,7 @@ mod tests {
         owner
             .input(InputEvent {
                 at: t0,
+                server_time_ms: None,
                 source: InputSource::Physical,
                 kind: InputKind::Key {
                     key: "Escape".into(),
@@ -261,6 +263,7 @@ mod tests {
         owner
             .input(InputEvent {
                 at: t0 + DOUBLE_ESCAPE_WINDOW + Duration::from_millis(50),
+                server_time_ms: None,
                 source: InputSource::Physical,
                 kind: InputKind::Key {
                     key: "Escape".into(),
@@ -274,6 +277,7 @@ mod tests {
         owner
             .input(InputEvent {
                 at: t0 + DOUBLE_ESCAPE_WINDOW + Duration::from_millis(200),
+                server_time_ms: None,
                 source: InputSource::Physical,
                 kind: InputKind::Key {
                     key: "Escape".into(),
