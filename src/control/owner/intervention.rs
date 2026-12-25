@@ -131,20 +131,10 @@ impl Owner {
         if physical && self.input_use != InputUse::Actuating && self.pointing_input(&event).await {
             return;
         }
-        let cause = if physical {
-            PauseCause::PhysicalTakeover
-        } else {
-            PauseCause::ExternalInput
-        };
-        // Physical events can queue while a local speech interruption drains.
-        let running = self.input_use == InputUse::Actuating
-            || self.status.state == Running
-            || (matches!(self.status.state, Ready | Listening)
-                && (self.authority.current_owner().is_some() || self.browser_check.is_some()))
-            || self.job.is_some() && self.pending.is_none()
-            || (self.status.state == Listening
-                && self.takeover_until.is_some_and(|until| event.at <= until));
-        let takeover = match event.kind {
+        // Skydive human-agent collaboration mode: physical mouse motion, clicks,
+        // scroll wheel, ordinary typing, and a single Escape do NOT auto-pause.
+        // Only double-Escape terminates, and Ctrl+Enter confirms an active review.
+        match event.kind {
             _ if event.is_interrupting_escape(self.config.interrupt_on_external_input) => {
                 if self
                     .last_escape
@@ -157,16 +147,11 @@ impl Owner {
                     return;
                 }
                 self.last_escape = Some(event);
-                if !matches!(self.status.state, Paused | Terminated) {
-                    let _ = self.pause_for(cause).await;
-                }
-                return;
             }
             InputKind::Key { key, pressed } if physical && self.status.state == Reviewing => {
                 match key.to_ascii_lowercase().as_str() {
                     "ctrl" | "control" | "control_l" | "control_r" => {
                         self.review_ctrl = pressed && self.job.is_none();
-                        return;
                     }
                     "enter" | "return" | "ctrl+enter"
                         if pressed
@@ -178,37 +163,124 @@ impl Owner {
                             ReviewOrigin::PhysicalShortcut,
                         )
                         .await;
-                        return;
                     }
-                    _ => pressed,
+                    _ => {}
                 }
             }
-            InputKind::Key { pressed, .. } => pressed,
-            // The user must be able to move the pointer to a trusted decision.
-            InputKind::Motion { dx, dy } => {
-                running
-                    && dx.hypot(dy) > self.config.deadband_px
-                    && self.overlay.active_trusted().is_none()
-            }
-            InputKind::Button {
-                pressed,
-                on_overlay,
-                ..
-            } => pressed && !(physical && on_overlay),
-            InputKind::Scroll { delta } => {
-                let owned = physical
-                    && self.status.state == Reviewing
-                    && self.pending.as_ref().is_some_and(|pending| {
-                        !pending.withdrawn
-                            && pending.pin.is_some()
-                            && self.desktop.review_scroll_owner(&event)
-                                == Some(pending.prompt.presentation_id)
-                    });
-                delta != 0 && !owned
-            }
-        };
-        if takeover && (running || self.status.state == Reviewing) {
-            let _ = self.pause_for(cause).await;
+            _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        desktop::{FakeDesktop, MouseButton},
+        models::routing::{RoutingConfig, build_models},
+        overlay::FakeOverlay,
+    };
+
+    fn test_owner() -> Owner {
+        let desktop = Arc::new(FakeDesktop::new());
+        let overlay: Arc<dyn Overlay> = Arc::new(FakeOverlay::new());
+        let models = build_models(&RoutingConfig::default()).unwrap();
+        Owner::new(
+            ControlConfig::default(),
+            desktop,
+            overlay,
+            None,
+            models,
+            ControlRuntime::default(),
+        )
+    }
+
+    #[tokio::test]
+    async fn physical_mouse_scroll_keys_and_single_escape_do_not_pause_running_session() {
+        let mut owner = test_owner();
+        owner.status.state = Running;
+        let t0 = Instant::now();
+
+        for (offset_ms, kind) in [
+            (0, InputKind::Motion { dx: 480.0, dy: 320.0 }),
+            (
+                20,
+                InputKind::Button {
+                    button: MouseButton::Left,
+                    pressed: true,
+                    on_overlay: false,
+                },
+            ),
+            (40, InputKind::Scroll { delta: -120 }),
+            (
+                60,
+                InputKind::Key {
+                    key: "a".into(),
+                    pressed: true,
+                },
+            ),
+            (
+                80,
+                InputKind::Key {
+                    key: "Escape".into(),
+                    pressed: true,
+                },
+            ),
+        ] {
+            owner
+                .input(InputEvent {
+                    at: t0 + Duration::from_millis(offset_ms),
+                    source: InputSource::Physical,
+                    kind,
+                })
+                .await;
+            assert_eq!(owner.status.state, Running, "offset {offset_ms}ms");
+            assert_eq!(owner.status.pause_cause, None, "offset {offset_ms}ms");
+        }
+    }
+
+    #[tokio::test]
+    async fn double_escape_within_window_terminates_immediately() {
+        let mut owner = test_owner();
+        owner.status.state = Running;
+        let t0 = Instant::now();
+
+        // First Escape + beyond window Escape: still Running
+        owner
+            .input(InputEvent {
+                at: t0,
+                source: InputSource::Physical,
+                kind: InputKind::Key {
+                    key: "Escape".into(),
+                    pressed: true,
+                },
+            })
+            .await;
+        assert_eq!(owner.status.state, Running);
+
+        owner
+            .input(InputEvent {
+                at: t0 + DOUBLE_ESCAPE_WINDOW + Duration::from_millis(50),
+                source: InputSource::Physical,
+                kind: InputKind::Key {
+                    key: "Escape".into(),
+                    pressed: true,
+                },
+            })
+            .await;
+        assert_eq!(owner.status.state, Running);
+
+        // Second Escape within DOUBLE_ESCAPE_WINDOW: immediately Terminated
+        owner
+            .input(InputEvent {
+                at: t0 + DOUBLE_ESCAPE_WINDOW + Duration::from_millis(200),
+                source: InputSource::Physical,
+                kind: InputKind::Key {
+                    key: "Escape".into(),
+                    pressed: true,
+                },
+            })
+            .await;
+        assert_eq!(owner.status.state, Terminated);
     }
 }

@@ -241,6 +241,13 @@ impl Codec for Protocol {
                 .unwrap()
                 .insert(0, json!({"role":"user","content":epoch.prefix}));
         }
+        if epoch.interactive_hud && matches!(self, Self::DeepSeek(_) | Self::OpenAI { .. }) {
+            const DESKTOP_HUD_SYSTEM_PROMPT: &str = "You are DeskDive, an on-screen Windows desktop voice and vision assistant. Your text replies are displayed directly on a floating HUD card on the user's screen. Always reply concisely in the user's language (default to Simplified Chinese, 1-3 short plain-text sentences without markdown tables). Whenever you complete a desktop action, answer a question, or encounter a failed action, always output a brief, clear spoken-style text reply stating what you did or observed — never finish silently without text.";
+            payload["messages"].as_array_mut().unwrap().insert(
+                0,
+                json!({"role":"system","content":DESKTOP_HUD_SYSTEM_PROMPT}),
+            );
+        }
         let path = match self {
             Self::Anthropic { thinking_budget } => {
                 return anthropic::request(

@@ -45,9 +45,10 @@ pub async fn run(
     control: &ControlHandle,
     prompt: Option<String>,
     locale: Locale,
+    keep_alive: bool,
 ) -> Result<(), Error> {
     let mut events = control.events().await?;
-    let interactive = io::stdin().is_terminal();
+    let interactive = keep_alive || io::stdin().is_terminal();
     let mut lines = console()?;
     let initial = control.status().await?;
     let mut eof = false;
@@ -67,8 +68,8 @@ pub async fn run(
         );
     }
     // Drain a command already accepted from stdin or --prompt. Continuous
-    // voice input alone must never keep a closed terminal session running.
-    while !eof || pending {
+    // voice input stays resident when --keep-alive is explicitly requested.
+    while !eof || pending || keep_alive {
         tokio::select! {
             biased;
             event = events.recv() => match event? {
@@ -167,7 +168,7 @@ pub async fn run(
     if writing {
         println!();
     }
-    if failed {
+    if failed && !keep_alive {
         return Err("The command did not finish.".into());
     }
     Ok(())

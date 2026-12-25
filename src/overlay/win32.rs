@@ -370,6 +370,15 @@ impl Layer {
             AlphaFormat: AC_SRC_ALPHA as u8,
         };
         let origin = POINT::default();
+        // On multi-monitor virtual desktops with negative origin (e.g. secondary display
+        // to the left/above primary), DWM can mis-clip partial prcDirty rectangles when
+        // pptDst has negative coordinates. Dib::upload_rects still copies only dirty
+        // pixels in memory while passing null() lets DWM composite cleanly across screens.
+        let dirty_ptr = if bounds.x < 0 || bounds.y < 0 {
+            null()
+        } else {
+            &dirty
+        };
         let info = UPDATELAYEREDWINDOWINFO {
             cbSize: size_of::<UPDATELAYEREDWINDOWINFO>() as u32,
             pptDst: &location,
@@ -378,7 +387,7 @@ impl Layer {
             pptSrc: &origin,
             pblend: &blend,
             dwFlags: ULW_ALPHA,
-            prcDirty: &dirty,
+            prcDirty: dirty_ptr,
             ..Default::default()
         };
         if unsafe { UpdateLayeredWindowIndirect(self.hwnd, &info) } == 0 {
@@ -528,13 +537,27 @@ impl Windows {
 
     fn show_layers(&self, command: SHOW_WINDOW_CMD) {
         unsafe {
-            ShowWindow(self.canvas.hwnd, command);
+            let raise = |hwnd: HWND| {
+                ShowWindow(hwnd, command);
+                if command == SW_SHOWNOACTIVATE {
+                    SetWindowPos(
+                        hwnd,
+                        HWND_TOPMOST,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                }
+            };
+            raise(self.canvas.hwnd);
             if let Some(layer) = &self.passive {
-                ShowWindow(layer.hwnd, command);
+                raise(layer.hwnd);
             }
-            ShowWindow(self.pill.hwnd, command);
+            raise(self.pill.hwnd);
             if self.panel_visible {
-                ShowWindow(self.panel.hwnd, command);
+                raise(self.panel.hwnd);
             }
         }
     }

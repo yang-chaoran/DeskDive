@@ -496,12 +496,17 @@ impl Overlay for NativeOverlay {
             if *slot == clean {
                 false
             } else {
-                *slot = clean;
+                *slot = clean.clone();
                 true
             }
         };
         if changed {
-            self.shared.reply_gen.fetch_add(1, Ordering::Release);
+            let next_gen = self.shared.reply_gen.fetch_add(1, Ordering::Release) + 1;
+            tracing::info!(
+                reply_gen = next_gen,
+                chars = clean.as_ref().map_or(0, |s| s.chars().count()),
+                "HUD reply card text updated"
+            );
             self.wake();
         }
     }
@@ -1105,7 +1110,7 @@ impl<S: Surfaces> Hud<S> {
         // Expire transient marks against the current clock while still
         // unmapped. Canvas::update repairs only the affected regions.
         let now = Instant::now();
-        let full = self.deferred;
+        let full = self.deferred || !self.mapped || self.pending_remap;
         let retired = self.retire_cues();
         let reply_changed = self.sync_reply();
         let changed = (self.live && !self.retired && self.accept_pending(self.context.generation_id))
@@ -1750,6 +1755,11 @@ impl<S: Surfaces> Hud<S> {
     fn poll(&mut self) -> ResultOf<()> {
         let inputs = self.windows.poll()?;
         let retired = self.retire_cues();
+        if self.scene.is_none()
+            && self.shared.reply_gen.load(Ordering::Acquire) != self.seen_reply_gen
+        {
+            self.present_ready()?;
+        }
         let Some(scene) = &self.scene else {
             return Ok(());
         };

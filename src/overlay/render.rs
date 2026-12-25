@@ -1525,13 +1525,79 @@ impl Renderer {
             );
             buffer.set_scroll(scroll);
             buffer.shape_until_scroll(&mut self.fonts, false);
-            draw_buffer(
-                (&mut self.fonts, &mut self.cache),
-                marks.pixels,
-                card.viewport,
-                INK,
-                &mut buffer,
-            );
+
+            let header_end_y = card
+                .text
+                .starts_with("你：")
+                .then(|| card.text.split_once('\n'))
+                .flatten()
+                .map_or(0_i32, |(head, _)| {
+                    measure_text(
+                        &mut self.fonts,
+                        head,
+                        Some(card.inner_width),
+                        s,
+                        Weight::NORMAL,
+                    )
+                    .1 as i32
+                        - card.scroll_y as i32
+                });
+            let is_warn = card.text.contains("\n⚠ ") || card.text.starts_with("⚠ ");
+            let header_tint = Color::rgb(138, 212, 252);
+            let body_tint = if is_warn { AMBER } else { INK };
+
+            let (pw, ph) = (marks.pixels.width() as i32, marks.pixels.height() as i32);
+            let vp = card.viewport;
+            let dst = marks.pixels.data_mut();
+            let left = buffer.scroll().horizontal.round() as i32;
+            buffer.draw(&mut self.fonts, &mut self.cache, INK, |x, y, w, h, c| {
+                let x = x - left;
+                for py in y..y + h as i32 {
+                    let tint = if py < header_end_y {
+                        header_tint
+                    } else {
+                        body_tint
+                    };
+                    for px in x..x + w as i32 {
+                        let (dx, dy) = (vp.x + px, vp.y + py);
+                        if px < 0
+                            || py < 0
+                            || px >= vp.width as i32
+                            || py >= vp.height as i32
+                            || !(0..pw).contains(&dx)
+                            || !(0..ph).contains(&dy)
+                        {
+                            continue;
+                        }
+                        let i = 4 * (dy as usize * pw as usize + dx as usize);
+                        let alpha = u32::from(c.a());
+                        for (d, src_ch) in dst[i..i + 4]
+                            .iter_mut()
+                            .zip([tint.r(), tint.g(), tint.b(), 255])
+                        {
+                            *d = ((u32::from(src_ch) * alpha + u32::from(*d) * (255 - alpha) + 127)
+                                / 255) as u8;
+                        }
+                    }
+                }
+            });
+
+            if header_end_y > 2
+                && (header_end_y as u32 + 4) < card.viewport.height
+                && let Some(div) = tiny_skia::Rect::from_xywh(
+                    card.viewport.x as f32,
+                    (card.viewport.y + header_end_y) as f32,
+                    card.viewport.width as f32,
+                    (1.0 * s).max(1.0),
+                )
+            {
+                marks.pixels.fill_rect(
+                    div,
+                    &paint(Color::rgba(148, 163, 184, 54)),
+                    Transform::identity(),
+                    None,
+                );
+            }
             if card.overflow_px > 0 {
                 let track_h = card.viewport.height as f32;
                 let total_h = track_h + card.overflow_px as f32;

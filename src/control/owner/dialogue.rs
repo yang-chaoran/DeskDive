@@ -884,6 +884,7 @@ impl Owner {
             self.prepare_brain(BrainInput::Text(text), reply);
             return;
         };
+        self.set_hud_prompt(&text);
         self.hud_command = Some(Arc::from(text));
         self.submit_instant(update, reply).await;
     }
@@ -909,6 +910,9 @@ impl Owner {
     }
 
     pub(super) fn prepare_brain(&mut self, input: BrainInput, reply: Option<Reply<()>>) {
+        if let BrainInput::Text(text) = &input {
+            self.set_hud_prompt(text);
+        }
         self.hud_command = match &input {
             BrainInput::Text(text) => Some(Arc::from(text.as_str())),
             _ => None,
@@ -1183,20 +1187,24 @@ impl Owner {
             if let Some(caller) = reply.command_reply {
                 let _ = caller.send(outcome);
             } else if let Err(error) = outcome {
-                self.report_error(error);
+                let msg = error.to_string();
+                self.set_hud_error(&msg);
+                self.report_error(msg);
             }
         }
     }
 
     async fn brain_error(&mut self, error: impl std::fmt::Display) {
+        let msg = error.to_string();
         if let Some(pending) = &mut self.pending {
             pending.withdraw(None);
             self.record_outcome(CommandOutcome::Failed);
             self.dialogue = None;
             self.stop_playback().await;
-            self.report_error(error);
+            self.set_hud_error(&msg);
+            self.report_error(msg);
         } else {
-            self.pause_with_error(error).await;
+            self.pause_with_error(msg).await;
         }
     }
 
@@ -1608,9 +1616,8 @@ impl Owner {
         if self.status.state != Listening || (text.is_empty() && !self.has_partial) {
             return;
         }
-        if !text.trim().is_empty() {
-            self.clear_hud_reply();
-        }
+        // Do NOT clear the previous turn's HUD reply card on speculative/uncommitted
+        // partial transcripts (ambient mic noise); clear only when a new turn begins.
         self.has_partial = !text.is_empty();
         self.feedback().send(HudCueKind::Partial(text));
     }

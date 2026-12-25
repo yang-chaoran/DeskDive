@@ -150,6 +150,9 @@ pub enum Command {
         /// Hide the HUD. With no display, only conversation is available.
         #[arg(long)]
         headless: bool,
+        /// Keep the session alive across recoverable errors when stdin is not a terminal.
+        #[arg(long, visible_alias = "daemon-run")]
+        keep_alive: bool,
     },
     /// Check the desktop, audio tools, local workers and model configuration.
     #[command(after_help = examples!("doctor --all-routes", "doctor --json | jq .", "doctor --config deskdive.example.toml"))]

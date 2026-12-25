@@ -512,6 +512,7 @@ pub(in crate::models) struct HttpEpoch {
     folded: SessionMemory,
     staged: StagedTurn,
     pub prefix: String,
+    pub interactive_hud: bool,
 }
 
 impl HttpEpoch {
@@ -545,6 +546,14 @@ impl HttpEpoch {
 
     fn install(&mut self, ctx: &Ctx, snapshot: Arc<EpochSnapshot>, mut folded: SessionMemory) {
         self.prefix = snapshot.reference_prefix();
+        self.interactive_hud = matches!(
+            ctx.command_origin,
+            Some(
+                crate::control::CommandOrigin::CommittedSpeech
+                    | crate::control::CommandOrigin::ProvisionalSpeech
+                    | crate::control::CommandOrigin::LocalText
+            )
+        );
         self.observed_mode = Some(ctx.execution_mode);
         // Flush and rotate may arrive on different streams. Identify the
         // installed reference so the next ordinary turn rechecks its profile.

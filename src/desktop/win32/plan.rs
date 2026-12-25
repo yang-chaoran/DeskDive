@@ -293,8 +293,58 @@ pub fn app_target(input: &str) -> Result<AppTarget<'_>, DesktopError> {
     }
 }
 
+/// Normalize common Chinese and mixed CN/EN Windows desktop application aliases.
+pub fn canonical_app_name(name: &str) -> &str {
+    let trimmed = name.trim();
+    match trimmed.to_lowercase().as_str() {
+        "edge"
+        | "edge浏览器"
+        | "edge 浏览器"
+        | "microsoft edge"
+        | "microsoft edge浏览器"
+        | "microsoft edge 浏览器"
+        | "微软edge"
+        | "微软 edge"
+        | "微软浏览器"
+        | "msedge"
+        | "msedge.exe" => "msedge",
+        "chrome"
+        | "chrome浏览器"
+        | "chrome 浏览器"
+        | "google chrome"
+        | "google chrome浏览器"
+        | "google chrome 浏览器"
+        | "谷歌浏览器"
+        | "谷歌chrome"
+        | "谷歌 chrome"
+        | "chrome.exe" => "chrome",
+        "firefox"
+        | "firefox浏览器"
+        | "firefox 浏览器"
+        | "mozilla firefox"
+        | "火狐"
+        | "火狐浏览器"
+        | "firefox.exe" => "firefox",
+        "记事本" => "notepad",
+        "计算器" => "calc",
+        "画图" | "画图板" => "mspaint",
+        "资源管理器" | "文件资源管理器" | "文件管理器" | "此电脑" | "我的电脑" => {
+            "explorer"
+        }
+        "任务管理器" => "taskmgr",
+        "控制面板" => "control",
+        "命令提示符" => "cmd",
+        "终端" | "windows terminal" | "windows 终端" | "windows终端" => "wt",
+        "windows powershell" => "powershell",
+        "截图工具" | "剪贴工具" => "SnippingTool",
+        "vscode" | "vs code" | "visual studio code" => "Code",
+        "微信" | "wechat" | "weixin" => "Weixin",
+        _ => trimmed,
+    }
+}
+
 fn browser(name: &str) -> Option<(&'static str, &'static [&'static str])> {
-    match name.to_ascii_lowercase().as_str() {
+    match canonical_app_name(name).to_ascii_lowercase().as_str() {
         "chrome" | "google chrome" | "chrome.exe" => {
             Some(("chrome.exe", &["Google", "Chrome", "Application"]))
         }
@@ -327,14 +377,15 @@ pub fn installed_browser(name: &str, roots: impl IntoIterator<Item = PathBuf>) -
 }
 
 fn executable_name(name: &str) -> Option<String> {
-    if name.contains('\\') {
+    let normalized = canonical_app_name(name);
+    if normalized.contains('\\') {
         None
-    } else if let Some((exe, _)) = browser(name) {
+    } else if let Some((exe, _)) = browser(normalized) {
         Some(exe.to_owned())
-    } else if name.to_ascii_lowercase().ends_with(".exe") {
-        Some(name.to_owned())
+    } else if normalized.to_ascii_lowercase().ends_with(".exe") {
+        Some(normalized.to_owned())
     } else {
-        Some(format!("{name}.exe"))
+        Some(format!("{normalized}.exe"))
     }
 }
 
@@ -402,18 +453,24 @@ pub fn resolve_start_app<'a>(
     target: &str,
     apps: &'a [StartApp],
 ) -> Result<Option<&'a str>, DesktopError> {
-    let needle = target.trim().to_lowercase();
-    if needle.is_empty() {
+    let raw_needle = target.trim().to_lowercase();
+    if raw_needle.is_empty() {
         return Ok(None);
     }
-    let wanted_browser = browser(&needle);
+    let start_alias = match raw_needle.as_str() {
+        "vscode" | "vs code" | "code" => Some("visual studio code"),
+        "wechat" | "weixin" | "微信" => Some("微信"),
+        _ => None,
+    };
+    let needle = start_alias.unwrap_or(raw_needle.as_str());
+    let wanted_browser = browser(&raw_needle);
     let mut best = None;
     let mut rank = 0;
     for app in apps {
         if app.id.is_empty() || app.id.contains(char::is_control) {
             continue;
         }
-        if app.id.to_lowercase() == needle {
+        if app.id.to_lowercase() == raw_needle || app.id.to_lowercase() == needle {
             return Ok(Some(&app.id));
         }
         if needle.contains('\\') {
@@ -422,7 +479,9 @@ pub fn resolve_start_app<'a>(
         let name = app.name.to_lowercase();
         // "Copilot" can be both one variant's exact label and a family name.
         // Keep all its distinct IDs in contention for the bare request.
-        let score = if name == needle && needle != "copilot" {
+        let score = if (name == needle || name == raw_needle) && needle != "copilot" {
+            2
+        } else if start_alias == Some("微信") && (name == "wechat" || name == "weixin") {
             2
         } else if let Some(expected) = wanted_browser {
             // For example, neither Chrome Remote Desktop nor Copilot in Edge
@@ -431,7 +490,7 @@ pub fn resolve_start_app<'a>(
                 continue;
             }
             1
-        } else if name.contains(&needle) && (needle == "copilot" || !name.contains("copilot")) {
+        } else if name.contains(needle) && (needle == "copilot" || !name.contains("copilot")) {
             1
         } else {
             continue;
@@ -657,5 +716,81 @@ mod tests {
         assert_eq!(start_app("EDITOR", &apps), Some("One!App"));
         assert_eq!(start_app("pho", &apps), None);
         assert_eq!(start_app("missing", &apps), None);
+    }
+
+    #[test]
+    fn chinese_and_english_app_aliases_resolve_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let edge_dir = dir.path().join("Microsoft").join("Edge").join("Application");
+        std::fs::create_dir_all(&edge_dir).unwrap();
+        let edge_exe = edge_dir.join("msedge.exe");
+        std::fs::write(&edge_exe, []).unwrap();
+
+        for alias in [
+            "Edge",
+            "Edge 浏览器",
+            "Edge浏览器",
+            "Microsoft Edge",
+            "微软Edge",
+            "微软浏览器",
+        ] {
+            assert_eq!(
+                installed_browser(alias, [dir.path().to_path_buf()]),
+                Some(edge_exe.clone()),
+                "alias: {alias}"
+            );
+        }
+
+        let sys_dir = tempfile::tempdir().unwrap();
+        for bin in ["notepad.exe", "explorer.exe", "calc.exe", "wt.exe"] {
+            std::fs::write(sys_dir.path().join(bin), []).unwrap();
+        }
+        let search = [sys_dir.path().to_path_buf()];
+        assert_eq!(
+            executable("记事本", &search, |_| None),
+            Some(sys_dir.path().join("notepad.exe"))
+        );
+        assert_eq!(
+            executable("资源管理器", &search, |_| None),
+            Some(sys_dir.path().join("explorer.exe"))
+        );
+        assert_eq!(
+            executable("计算器", &search, |_| None),
+            Some(sys_dir.path().join("calc.exe"))
+        );
+        assert_eq!(
+            executable("终端", &search, |_| None),
+            Some(sys_dir.path().join("wt.exe"))
+        );
+
+        let apps: Vec<StartApp> = serde_json::from_str(
+            r#"[
+                {"Name":"Codex Dream Skin","AppID":"Auto.Codex"},
+                {"Name":"Visual Studio Code","AppID":"Microsoft.VisualStudioCode"},
+                {"Name":"Microsoft Edge","AppID":"MSEdge"},
+                {"Name":"Google Chrome","AppID":"Chrome"},
+                {"Name":"微信","AppID":"D:\\software\\Tencent\\Weixin\\Weixin.exe"},
+                {"Name":"卸载微信","AppID":"D:\\software\\Tencent\\Weixin\\Uninstall.exe"}
+            ]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            start_app("VS Code", &apps),
+            Some("Microsoft.VisualStudioCode")
+        );
+        assert_eq!(
+            start_app("vscode", &apps),
+            Some("Microsoft.VisualStudioCode")
+        );
+        assert_eq!(start_app("Edge 浏览器", &apps), Some("MSEdge"));
+        assert_eq!(start_app("谷歌浏览器", &apps), Some("Chrome"));
+        assert_eq!(
+            start_app("微信", &apps),
+            Some(r"D:\software\Tencent\Weixin\Weixin.exe")
+        );
+        assert_eq!(
+            start_app("WeChat", &apps),
+            Some(r"D:\software\Tencent\Weixin\Weixin.exe")
+        );
     }
 }

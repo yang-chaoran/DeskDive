@@ -1082,8 +1082,10 @@ async fn execute(mut cli: Cli) -> Result<(), Error> {
     let host = server.as_ref().map(DaemonServer::host);
     let work = async {
         match command {
-            Command::Run { prompt, .. } => {
-                interactive::run(host.unwrap().control(), prompt, hud_locale).await?;
+            Command::Run {
+                prompt, keep_alive, ..
+            } => {
+                interactive::run(host.unwrap().control(), prompt, hud_locale, keep_alive).await?;
             }
             Command::Bench { output, .. } => {
                 let session = match (host, &attached) {
@@ -1315,6 +1317,7 @@ mod tests {
             text_only: false,
             dev: false,
             headless: false,
+            keep_alive: false,
         };
         let bench = Command::Bench {
             output: PathBuf::new(),

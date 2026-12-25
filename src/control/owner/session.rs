@@ -61,6 +61,19 @@ impl Owner {
     pub(super) async fn settle_turn(&mut self) {
         let was_running = self.status.state == Running;
         if was_running {
+            if self.hud_reply.trim().is_empty()
+                && self.hud_prompt.is_some()
+                && self.hud_status.as_deref() == Some("思考中…")
+            {
+                self.hud_status = Some(
+                    if self.turn_outcome.is_success() {
+                        "✓ 已执行完成。".into()
+                    } else {
+                        "⚠ 操作未完成。".into()
+                    },
+                );
+                self.sync_hud_card();
+            }
             if self.speech.is_some() {
                 self.status.state = Listening;
             } else {
@@ -231,7 +244,9 @@ impl Owner {
     }
 
     pub(super) async fn pause_with_error(&mut self, error: impl std::fmt::Display) {
-        self.report_error(error);
+        let msg = error.to_string();
+        self.set_hud_error(&msg);
+        self.report_error(msg);
         self.record_outcome(CommandOutcome::Failed);
         let _ = self.interrupt(Paused).await;
     }
@@ -446,9 +461,67 @@ impl Owner {
         }
     }
 
+    fn sync_hud_card(&self) {
+        let body = if !self.hud_reply.trim().is_empty() {
+            if let Some(status) = &self.hud_status {
+                format!("{}\n{status}", self.hud_reply.trim_end())
+            } else {
+                self.hud_reply.clone()
+            }
+        } else {
+            self.hud_status.clone().unwrap_or_default()
+        };
+        let combined = match (&self.hud_prompt, body.trim().is_empty()) {
+            (Some(prompt), false) => format!("你：{prompt}\n{body}"),
+            (Some(prompt), true) => format!("你：{prompt}"),
+            (None, false) => body,
+            (None, true) => String::new(),
+        };
+        let snapshot = (!combined.trim().is_empty()).then(|| Arc::<str>::from(combined.as_str()));
+        self.overlay.set_reply_text(snapshot);
+    }
+
+    pub(super) fn set_hud_prompt(&mut self, raw: &str) {
+        let compact = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+        if compact.is_empty() {
+            return;
+        }
+        let summary: String = if compact.chars().count() > 96 {
+            let mut s: String = compact.chars().take(95).collect();
+            s.push('…');
+            s
+        } else {
+            compact
+        };
+        self.hud_prompt = Some(summary);
+        if self.hud_reply.trim().is_empty() {
+            self.hud_status = Some("思考中…".into());
+        }
+        self.sync_hud_card();
+    }
+
+    pub(super) fn set_hud_error(&mut self, raw: &str) {
+        let clean = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+        if clean.is_empty() {
+            return;
+        }
+        let short: String = if clean.chars().count() > 160 {
+            let mut s: String = clean.chars().take(159).collect();
+            s.push('…');
+            s
+        } else {
+            clean
+        };
+        self.hud_status = Some(format!("⚠ {short}"));
+        self.sync_hud_card();
+    }
+
     pub(super) fn append_hud_reply(&mut self, delta: &str) {
         if delta.is_empty() {
             return;
+        }
+        if self.hud_status.as_deref() == Some("思考中…") {
+            self.hud_status = None;
         }
         if self.hud_reply_break_pending {
             self.hud_reply_break_pending = false;
@@ -465,12 +538,12 @@ impl Owner {
             }
             self.hud_reply.drain(..cut);
         }
-        let snapshot =
-            (!self.hud_reply.trim().is_empty()).then(|| Arc::<str>::from(self.hud_reply.as_str()));
-        self.overlay.set_reply_text(snapshot);
+        self.sync_hud_card();
     }
 
     pub(super) fn clear_hud_reply(&mut self) {
+        self.hud_prompt = None;
+        self.hud_status = None;
         self.hud_reply.clear();
         self.hud_reply_break_pending = false;
         self.overlay.set_reply_text(None);
@@ -854,17 +927,37 @@ mod tests {
         owner.begin_turn();
         assert!(fake_overlay.reply_text().is_none());
 
-        // Spoken partial transcript in Listening state also clears previous reply
-        owner.append_hud_reply("上一轮停留回复");
+        // Skydive prompt header + streaming reply + ambient mic partial must NOT erase card!
+        owner.set_hud_prompt("帮我打开 Edge 浏览器");
+        assert_eq!(
+            fake_overlay.reply_text().as_deref(),
+            Some("你：帮我打开 Edge 浏览器\n思考中…")
+        );
+        owner.append_hud_reply("已为你打开 Microsoft Edge 浏览器。");
+        assert_eq!(
+            fake_overlay.reply_text().as_deref(),
+            Some("你：帮我打开 Edge 浏览器\n已为你打开 Microsoft Edge 浏览器。")
+        );
+        owner.status.state = Running;
         owner.settle_turn().await;
         owner.status.state = Listening;
-        owner.partial(String::new());
-        assert_eq!(fake_overlay.reply_text().as_deref(), Some("上一轮停留回复"));
-        owner.partial("帮我打开记事本".into());
-        assert!(fake_overlay.reply_text().is_none());
+        owner.partial("嗯".into());
+        assert_eq!(
+            fake_overlay.reply_text().as_deref(),
+            Some("你：帮我打开 Edge 浏览器\n已为你打开 Microsoft Edge 浏览器。"),
+            "ambient partial noise must NOT erase settled reply card"
+        );
+
+        // Error surfacing on HUD card
+        owner.begin_turn();
+        owner.set_hud_prompt("打开未知软件");
+        owner.pause_with_error("Cannot resolve application").await;
+        assert_eq!(
+            fake_overlay.reply_text().as_deref(),
+            Some("你：打开未知软件\n⚠ Cannot resolve application")
+        );
 
         // Session reset clears reply
-        owner.append_hud_reply("待重置回复");
         owner
             .reset_session(SessionResetReason::UserRequested)
             .await

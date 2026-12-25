@@ -343,7 +343,10 @@ impl<C: Codec> Client<C> {
     ) -> Result<Assistant, AttemptError> {
         let cfg = &self.config;
         let mut tools = declarations_for_mode(cfg.motor, epoch.mode(), cfg.blocks, cfg.still);
-        if C::CHAT && epoch.mode() != crate::control::ExecutionMode::Guide {
+        if C::CHAT
+            && !epoch.interactive_hud
+            && epoch.mode() != crate::control::ExecutionMode::Guide
+        {
             tools::allow_finish_on_success(&mut tools);
         }
 
